@@ -1,0 +1,9 @@
+keyboard
+pystray
+requests
+truststore
+yt-dlp[default]
+Pillow
+PySide6
+PySide6-Addons
+pywin32

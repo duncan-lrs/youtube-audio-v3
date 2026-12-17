@@ -1,0 +1,130 @@
+YouTube Audio v.3.5.8 - Changelog
+=================================
+
+[v3.5.8] - 2026-12-17
+---------------------
+Fixed:
+- Prevent an older playback thread from registering its MPV process after a new
+  track has begun, which could leave the previous track playing alongside it.
+- Synchronize playback-session changes with MPV process and IPC registration so
+  stale sessions terminate instead of taking ownership of the active player.
+
+[v3.5.7] - 2026-12-17
+---------------------
+Changed:
+- Restored the v2-style YouTube playback path: yt-dlp 2026.11.23, default
+  best-audio format selection, cookie use, MPV-first retries, and direct-stream
+  fallback behavior. The v3 live/DVR interface remains.
+
+Fixed:
+- Bundle the selected yt-dlp version inside the portable folder and load it
+  before startup dependency checks, so the bundled runtime cannot silently
+  select a different extractor version.
+- Prefer the actual bundled MPV executable over an incomplete mpv.COM launcher.
+- Stage extractor updates beside the bundled package so updates work when the
+  portable folder is on a different drive from the user's profile.
+
+[v3.5.6] - 2026-12-16
+---------------------
+Fixed:
+- Player dock subtitle used a broken "?" between the channel and the mix
+  title. It now uses a middle dot.
+
+[v3.5.5] - 2026-12-14
+---------------------
+Changed:
+- Conditional Results Tab Visibility: Hides the Results navigation tab when
+  nothing has been searched, displaying it only while an active search or
+  search result list is present and hiding it again when cleared.
+
+[v3.5.4] - 2026-12-14
+---------------------
+Changed:
+- Auto-Hide Live Pill on Non-Live Tracks: Completely hides the Live status
+  pill during regular on-demand videos and only displays it during live
+  broadcasts.
+- Full-Broadcast & DVR-Clamped Live Timeline: Syncs mpv seekable-ranges and
+  demuxer-cache-state so the live scrubber spans 0:00 to the live edge when
+  DVR covers the full broadcast, shrinks the left bound to the earliest
+  rewindable point on streams past YouTube's DVR limit, and displays -MM:SS
+  behind live on the left against total live broadcast length on the right.
+
+[v3.5.3] - 2026-12-13
+---------------------
+Added:
+- Interactive Live Button & Dynamic Status Light: Converted the Live status light
+  and label into a clickable button on the left of the scrubber bar. Glowing red
+  indicates playback at the live edge; scrubbing backward on the timeline shifts
+  the light to grey and displays the behind-live offset; clicking the Live button
+  immediately flies back to the live edge and turns the light red again.
+- Scrubbable Live Timeline & Actual Streamed Timer: Enabled interactive DVR
+  timeline scrubbing during live streams while hiding the left elapsed timestamp
+  at the live edge (retaining a permanent fixed timestamp slot so the timeline
+  stays linearly aligned) and displaying the actual live broadcast duration
+  ticking in real time on the right.
+
+Changed:
+- Feed Card Live Time Length: Updated live stream cards to display "Live" instead
+  of "Audio" as their duration label.
+
+Fixed:
+- Home Feed Live Detection: Detected LIVE overlays, badges, and viewer counts on
+  feed cards and synced mpv's DVR window bounds to the timeline without overwriting
+  the live stream timer.
+
+[v3.5.2] - 2026-12-13
+---------------------
+Fixed:
+- Session Validation & Fake "Signed in" Badge: Verifies YouTube's server-side
+  logged-in state (`LOGGED_IN` / `loggedOut`), uses domain-scoped cookie jars,
+  persists rotated `Set-Cookie` / `RotateCookies` tokens, and immediately shows
+  "Session expired - Sign in" instead of a false "Signed in ✓" indicator when a
+  session is rejected or expired.
+- Home Feed Fallback: Stopped replacing expired-session Home Feeds with generic
+  "music chill ambient focus" search results; shows an inline "Sign in again"
+  prompt when a session expires and uses YouTube Music when browsing signed out.
+
+[v3.5.1] - 2026-12-13
+---------------------
+Fixed:
+- Mix cards on Home use the first video thumbnail in the mix (same idea as YouTube)
+  instead of a grey placeholder.
+
+[v3.4.2] - 2026-12-13
+---------------------
+Fixed:
+- Clean-PC first run: Launch_YouTubeAudio.bat and an in-app bootstrap install
+  truststore, keyboard, pystray, requests, and the rest of requirements.txt
+  before GUI imports, and prefer bundled runtime\python over a bare system Python.
+
+[v3.4.1] - 2026-12-13
+---------------------
+Added:
+- Frosted Restriction Modal: Pauses and freezes all audio playback immediately when
+  encountering members-only, private, age-restricted, or bot-check videos instead of
+  silently auto-skipping the queue.
+- Account & Modal Controls: Added Change Account and Close buttons on a centered
+  dark modal card over a frosted background blur so users can switch accounts or keep
+  playback paused.
+- Portable bin\ Runtime Support: Automatically prepends APP_DIR\bin to PATH at startup
+  so bundled mpv.exe and deno.exe binaries work out of the box on any Windows PC.
+
+Changed:
+- Signed-In Stream Priority: Uses active signed-in cookies on Attempt 1 (with cookieless
+  fallback on Attempt 2) to eliminate unnecessary bot-check retry interruptions.
+- Plain-Text Documentation: Standardized README.txt, CHANGELOG.txt, and NOTICE.txt to
+  v3.4.1.
+
+Fixed:
+- Direct Audio Stream Resolution: Enabled remote_components: ["ejs:github"] so YouTube
+  JS player challenges resolve reliably without "Requested format is not available".
+- Windows Binary & Wrapper Selection: Prioritizes mpv.exe over mpv.COM and real
+  yt-dlp.exe over .bat wrappers to prevent Subprocess failed: init crashes.
+- Status Bar Error Reporting: Joined stderr capture before logging and wired error
+  classification into the player status bar so empty Track error () messages do not occur.
+- Windows Encoding & Pillow 14: Replaced Unicode em-dashes with ASCII hyphens and
+  updated Image.getdata() calls for Pillow 14 compatibility.
+
+[v3.4.0] - Baseline
+-------------------
+- Initial v3.4 playback engine, Mix autoplay queue, and optional YouTube sign-in.

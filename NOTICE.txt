@@ -1,0 +1,9 @@
+YouTube Audio v.3.5.8 is an unofficial, independent Windows app.
+
+It is not affiliated with, endorsed by, or sponsored by YouTube, Google, or any related company.
+You must sign in with your own Google account. Use of YouTube is governed by YouTube's Terms of Service.
+This app streams audio through the local mpv player. Do not use it to infringe copyrights.
+
+Session cookies are stored only on this PC under:
+  %LOCALAPPDATA%\YouTubeAudioV3
+They are not shared with the older YouTube Audio 2.x install.
