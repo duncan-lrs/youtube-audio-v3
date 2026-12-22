@@ -30,13 +30,16 @@ except Exception:
     pass
 import atexit
 import base64
+from bisect import bisect_right
 from collections import OrderedDict, deque
 import ctypes
 from ctypes import wintypes
 from email.utils import parsedate_to_datetime
 import hashlib
+import html
 import io
 import json
+import math
 import os
 for _rt_sub in ("deno", "mpv"):
     _rt_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runtime", _rt_sub)
@@ -516,16 +519,23 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFrame,
+    QGraphicsOpacityEffect,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
     QStackedWidget,
     QTextEdit,
     QVBoxLayout,
@@ -535,8 +545,8 @@ from PySide6.QtWidgets import (
 
 # ---------------- Configuration & DESIGN.md Tokens ----------------
 APP_NAME = "YouTube Audio"
-APP_VERSION = "3.5.8"
-APP_LAST_UPDATED = "Dec 17, 2026"
+APP_VERSION = "3.6.3"
+APP_LAST_UPDATED = "Dec 18, 2026"
 APP_PUBLISHER = "YouTube Audio"
 SHORTCUT_NAME = "YouTube Audio.lnk"
 UNINSTALL_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\YouTubeAudioV3"
@@ -999,6 +1009,84 @@ def format_time(seconds: float | int) -> str:
     if h > 0:
         return f"{h}:{m:02d}:{s:02d}"
     return f"{m}:{s:02d}"
+
+
+def _subtitle_tracks_from_info(info: dict) -> list[dict[str, str]]:
+    tracks = []
+    seen_urls = set()
+    for field, kind in (("subtitles", "uploaded"), ("automatic_captions", "automatic")):
+        languages = info.get(field)
+        if not isinstance(languages, dict):
+            continue
+        for language_code, formats in languages.items():
+            if language_code == "live_chat" or not isinstance(formats, list):
+                continue
+            selected = next(
+                (
+                    item
+                    for item in formats
+                    if isinstance(item, dict)
+                    and str(item.get("ext") or "").lower() == "vtt"
+                    and item.get("url")
+                ),
+                None,
+            )
+            if not selected:
+                continue
+            url = str(selected["url"])
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            name = re.sub(r"\s+", " ", str(selected.get("name") or language_code)).strip()
+            if kind == "uploaded":
+                label = f"{name} (uploaded)"
+            elif language_code.endswith("-orig"):
+                label = f"{name} (original)"
+            elif " from " in name.lower():
+                label = f"{name} (translated)"
+            else:
+                label = f"{name} (automatic or translated)"
+            tracks.append(
+                {
+                    "language_code": str(language_code),
+                    "kind": kind,
+                    "label": label,
+                    "url": url,
+                }
+            )
+    return tracks
+
+
+def _parse_webvtt(text: str) -> list[tuple[float, float, str]]:
+    def timestamp(value: str) -> float | None:
+        parts = value.replace(",", ".").split(":")
+        try:
+            if len(parts) == 3:
+                hours, minutes, seconds = parts
+                return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+            if len(parts) == 2:
+                minutes, seconds = parts
+                return int(minutes) * 60 + float(seconds)
+        except ValueError:
+            return None
+        return None
+
+    cues = []
+    for block in re.split(r"\r?\n\s*\r?\n", (text or "").lstrip("\ufeff").replace("\r", "")):
+        lines = block.splitlines()
+        timing_index = next((i for i, line in enumerate(lines) if "-->" in line), None)
+        if timing_index is None:
+            continue
+        left, right = lines[timing_index].split("-->", 1)
+        start = timestamp(left.strip().split()[0]) if left.strip() else None
+        end = timestamp(right.strip().split()[0]) if right.strip() else None
+        cue_text = " ".join(line.strip() for line in lines[timing_index + 1 :] if line.strip())
+        cue_text = html.unescape(re.sub(r"<[^>]*>", "", cue_text)).strip()
+        if start is None or end is None or end <= start or not cue_text:
+            continue
+        cues.append((start, end, cue_text))
+    cues.sort(key=lambda cue: (cue[0], cue[1]))
+    return cues
 
 
 def is_direct_url(text: str) -> bool:
@@ -2250,7 +2338,7 @@ def _yt_audio_write_shortcut(lnk_path: str, target_exe: str, arguments: str, wor
         "$s.Arguments = $env:_YTA_ARG; "
         "$s.WorkingDirectory = $env:_YTA_DIR; "
         "$s.WindowStyle = 7; "
-        "$s.Description = 'YouTube Audio v.3.5.8'; "
+        "$s.Description = 'YouTube Audio v.3.6.3'; "
         "if ($env:_YTA_ICO) { $s.IconLocation = $env:_YTA_ICO }; "
         "$s.Save()"
     )
@@ -2495,7 +2583,9 @@ def _suspend_all_marquees():
 def _resume_all_marquees(delay_ticks: int = 27):
     for m in list(_ACTIVE_MARQUEES):
         try:
-            m._resume_for_shown_window(delay_ticks=delay_ticks)
+            m._resume_for_shown_window(
+                delay_ticks=getattr(m, "_show_delay_ticks", delay_ticks)
+            )
         except Exception:
             _ACTIVE_MARQUEES.discard(m)
 
@@ -2519,19 +2609,32 @@ class _WindowMarqueeVisibilityFilter(QObject):
 
 
 class MarqueeLabel(QLabel):
-    def __init__(self, text="", parent=None):
+    def __init__(
+        self,
+        text="",
+        parent=None,
+        *,
+        scroll_step: float = 1.15,
+        scroll_gap: int = 48,
+        scroll_interval_ms: int = 30,
+        scroll_delay_ticks: int = 47,
+    ):
         super().__init__(text, parent)
         self._offset = 0.0
-        self._pause_ticks = 47   # ~1.4s initial/loop reading dwell at 30ms/tick
-        self._gap = 48
-        self._step = 1.15
+        self._scroll_delay_ticks = max(0, int(scroll_delay_ticks))
+        self._show_delay_ticks = min(27, self._scroll_delay_ticks)
+        self._pause_ticks = self._scroll_delay_ticks
+        self._gap = max(0, int(scroll_gap))
+        self._step = max(0.1, float(scroll_step))
+        self._entry_offset = 0.0
+        self._scroll_enabled = True
         self._hovered = False
         self._timer = QTimer(self)
-        self._timer.setInterval(30)
+        self._timer.setInterval(max(10, int(scroll_interval_ms)))
         self._timer.timeout.connect(self._on_tick)
         _ACTIVE_MARQUEES.add(self)
         self.destroyed.connect(lambda *_: _ACTIVE_MARQUEES.discard(self))
-        self._update_scroll_state(reset=True, delay_ticks=47)
+        self._update_scroll_state(reset=True, delay_ticks=self._scroll_delay_ticks)
 
     def minimumSizeHint(self):
         sz = super().minimumSizeHint()
@@ -2542,7 +2645,22 @@ class MarqueeLabel(QLabel):
         if new_txt == self.text():
             return
         super().setText(new_txt)
-        self._update_scroll_state(reset=True, delay_ticks=47)
+        self._update_scroll_state(reset=True, delay_ticks=self._scroll_delay_ticks)
+        self.update()
+
+    def set_entry_offset(self, offset: float):
+        self._entry_offset = float(offset)
+        self.update()
+
+    def entry_offset(self) -> float:
+        return self._entry_offset
+
+    def set_scrolling_enabled(self, enabled: bool):
+        enabled = bool(enabled)
+        if self._scroll_enabled == enabled:
+            return
+        self._scroll_enabled = enabled
+        self._update_scroll_state(reset=True, delay_ticks=self._scroll_delay_ticks)
         self.update()
 
     def enterEvent(self, event):
@@ -2559,7 +2677,7 @@ class MarqueeLabel(QLabel):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._update_scroll_state(reset=True, delay_ticks=27)
+        self._update_scroll_state(reset=True, delay_ticks=self._show_delay_ticks)
 
     def hideEvent(self, event):
         self._pause_for_hidden_window()
@@ -2568,25 +2686,28 @@ class MarqueeLabel(QLabel):
     def _pause_for_hidden_window(self):
         self._timer.stop()
         self._offset = 0.0
-        self._pause_ticks = 27
+        self._pause_ticks = self._show_delay_ticks
 
-    def _resume_for_shown_window(self, delay_ticks: int = 27):
-        self._update_scroll_state(reset=True, delay_ticks=delay_ticks)
+    def _resume_for_shown_window(self, delay_ticks: int | None = None):
+        delay = self._show_delay_ticks if delay_ticks is None else delay_ticks
+        self._update_scroll_state(reset=True, delay_ticks=delay)
         self.update()
 
     def _needs_scroll(self) -> bool:
         txt = self.text()
-        if not txt:
+        if not txt or not self._scroll_enabled or self.wordWrap():
             return False
         avail_w = self.contentsRect().width()
         if avail_w <= 10:
             return False
         return self.fontMetrics().horizontalAdvance(txt) > avail_w
 
-    def _update_scroll_state(self, reset: bool = False, delay_ticks: int = 47):
+    def _update_scroll_state(self, reset: bool = False, delay_ticks: int | None = None):
         if reset:
             self._offset = 0.0
-            self._pause_ticks = delay_ticks
+            self._pause_ticks = (
+                self._scroll_delay_ticks if delay_ticks is None else max(0, delay_ticks)
+            )
         if _is_widget_window_shown(self) and self._needs_scroll():
             if not self._timer.isActive():
                 self._timer.start()
@@ -2610,14 +2731,17 @@ class MarqueeLabel(QLabel):
         self._offset += self._step
         if self._offset >= span:
             self._offset = 0.0
-            self._pause_ticks = 47
+            self._pause_ticks = self._scroll_delay_ticks
         self.update()
 
     def paintEvent(self, event):
         txt = self.text()
         cr = self.contentsRect()
         text_w = self.fontMetrics().horizontalAdvance(txt) if txt else 0
-        if not txt or text_w <= cr.width() or cr.width() <= 10:
+        if not txt or cr.width() <= 10 or self.wordWrap():
+            super().paintEvent(event)
+            return
+        if text_w <= cr.width() and abs(self._entry_offset) < 0.1:
             super().paintEvent(event)
             return
         painter = QPainter(self)
@@ -2625,13 +2749,43 @@ class MarqueeLabel(QLabel):
         painter.setFont(self.font())
         painter.setPen(self.palette().color(self.foregroundRole()))
         painter.setClipRect(cr)
+        if text_w > cr.width() and not self._scroll_enabled:
+            elided = self.fontMetrics().elidedText(
+                txt,
+                Qt.TextElideMode.ElideRight,
+                cr.width(),
+            )
+            painter.drawText(
+                QRectF(cr.x(), cr.y() + self._entry_offset, cr.width(), cr.height()),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter,
+                elided,
+            )
+            painter.end()
+            return
+        if text_w <= cr.width():
+            flags = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter
+            painter.drawText(
+                QRectF(cr.x(), cr.y() + self._entry_offset, cr.width(), cr.height()),
+                flags,
+                txt,
+            )
+            painter.end()
+            return
         span = text_w + self._gap
         x1 = float(cr.x()) - self._offset
         x2 = x1 + span
         flags = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-        painter.drawText(QRectF(x1, cr.y(), text_w + 12, cr.height()), flags, txt)
+        painter.drawText(
+            QRectF(x1, cr.y() + self._entry_offset, text_w + 12, cr.height()),
+            flags,
+            txt,
+        )
         if x2 < cr.right():
-            painter.drawText(QRectF(x2, cr.y(), text_w + 12, cr.height()), flags, txt)
+            painter.drawText(
+                QRectF(x2, cr.y() + self._entry_offset, text_w + 12, cr.height()),
+                flags,
+                txt,
+            )
         painter.end()
 
 
@@ -2643,6 +2797,7 @@ class VectorIconButton(QPushButton):
         icon_kind: str,
         size: int = 34,
         circle_accent: bool = False,
+        active_circle: bool = False,
         tooltip: str = "",
         parent=None,
     ):
@@ -2650,6 +2805,7 @@ class VectorIconButton(QPushButton):
         self.icon_kind = icon_kind
         self.btn_size = size
         self.circle_accent = circle_accent
+        self.active_circle = active_circle
         self._hovered = False
         self._pressed = False
         self._active_toggle = False
@@ -2725,6 +2881,23 @@ class VectorIconButton(QPushButton):
             p.setBrush(QBrush(bg))
             p.drawEllipse(QRectF(1.0, 1.0, w - 2.0, h - 2.0))
             fg = QColor("#FFFFFF") if self.isEnabled() else QColor(TOKEN_TEXT_MUTED)
+        elif self._active_toggle and self.active_circle:
+            if not self.isEnabled():
+                bg = QColor(TOKEN_BG_TERTIARY)
+                fg = QColor(TOKEN_TEXT_MUTED)
+            else:
+                accent = (
+                    self._accent_active
+                    if self._pressed
+                    else self._accent_hover
+                    if self._hovered
+                    else self._accent_color
+                )
+                bg = accent.darker(125)
+                fg = QColor("#FFFFFF")
+            p.setPen(QPen(QColor(TOKEN_BORDER_FOCUS), 1.0))
+            p.setBrush(QBrush(bg))
+            p.drawEllipse(QRectF(1.0, 1.0, w - 2.0, h - 2.0))
         else:
             if self._active_toggle:
                 p.setPen(Qt.PenStyle.NoPen)
@@ -2870,6 +3043,22 @@ class VectorIconButton(QPushButton):
             p.drawLine(QPointF(cx + 0.5, cy - 5.0), QPointF(cx + 5.0, cy - 5.0))
             p.drawLine(QPointF(cx + 5.0, cy - 5.0), QPointF(cx + 5.0, cy - 0.5))
             p.drawArc(QRectF(cx - 5.5, cy - 3.5, 9.0, 9.0), 90 * 16, 180 * 16)
+        elif self.icon_kind == "cc":
+            p.setPen(QPen(fg, 1.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(cx - 9.0, cy - 6.5, 18.0, 13.0), 3.0, 3.0)
+            p.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+            p.drawText(QRectF(cx - 7.5, cy - 5.0, 15.0, 10.0), Qt.AlignmentFlag.AlignCenter, "CC")
+        elif self.icon_kind == "settings":
+            p.setPen(QPen(fg, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QRectF(cx - 6.2, cy - 6.2, 12.4, 12.4))
+            p.drawEllipse(QRectF(cx - 2.2, cy - 2.2, 4.4, 4.4))
+            for angle in range(0, 360, 45):
+                radians = angle * 3.141592653589793 / 180.0
+                inner = QPointF(cx + 6.0 * math.cos(radians), cy + 6.0 * math.sin(radians))
+                outer = QPointF(cx + 9.0 * math.cos(radians), cy + 9.0 * math.sin(radians))
+                p.drawLine(inner, outer)
 
 
 class LiveIndicatorWidget(QWidget):
@@ -3522,6 +3711,46 @@ class TrackRowWidget(QWidget):
         painter.end()
 
 
+class TickCheckBox(QCheckBox):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        indicator = self.style().subElementRect(
+            QStyle.SubElement.SE_CheckBoxIndicator,
+            option,
+            self,
+        )
+        if indicator.isEmpty():
+            return
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(
+            QPen(
+                QColor("#FFFFFF"),
+                2.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        middle = QPointF(indicator.left() + 6.0, indicator.bottom() - 4.0)
+        painter.drawLine(
+            QPointF(indicator.left() + 3.0, indicator.center().y()),
+            middle,
+        )
+        painter.drawLine(
+            middle,
+            QPointF(indicator.right() - 3.0, indicator.top() + 4.0),
+        )
+        painter.end()
+
+
 class YouTubeAudioWindow(QMainWindow):
     def __init__(self, preflight: bool = False):
         super().__init__()
@@ -3555,7 +3784,28 @@ class YouTubeAudioWindow(QMainWindow):
         self._clock_anchor_pos = 0.0
         self._clock_anchor_mono = time.monotonic()
         self._clock_running = False
+        self._clock_resolution_pending = False
         self.is_seeking = False
+        self._subtitle_lock = threading.RLock()
+        self._subtitle_track_token = ""
+        self._subtitle_request_token = 0
+        self.subtitle_tracks: list[dict[str, str]] = []
+        self.selected_subtitle_track: dict[str, str] | None = None
+        self.subtitle_cues: list[tuple[float, float, str]] = []
+        self._subtitle_cue_starts: list[float] = []
+        self.subtitle_enabled = False
+        self.subtitle_scrolling_enabled = True
+        self._subtitle_base_font_size = 16
+        self._subtitle_min_font_size = 12
+        self._subtitle_error_text = ""
+        self.subtitle_preferred_language: str | None = None
+        self._subtitle_dock_anim: QVariantAnimation | None = None
+        self._subtitle_text_anim: QVariantAnimation | None = None
+        self._subtitle_exit_animating = False
+        self._subtitle_language_popup: QFrame | None = None
+        self._dock_base_height = 92
+        self._dock_subtitle_base_height = 154
+        self._dock_subtitle_height = self._dock_subtitle_base_height
 
         # Queue & Mix State
         self.is_mix_mode = False
@@ -3614,6 +3864,9 @@ class YouTubeAudioWindow(QMainWindow):
         self._apply_window_icons()
         self._build_ui()
         self._apply_theme_colors(self._theme)
+        self._subtitle_timer = QTimer(self)
+        self._subtitle_timer.setInterval(120)
+        self._subtitle_timer.timeout.connect(self._update_subtitle_caption)
 
         if self._preflight:
             QTimer.singleShot(25, self._finish_preflight)
@@ -4405,7 +4658,7 @@ class YouTubeAudioWindow(QMainWindow):
         # 4. Elevated Bottom Player Dock (Fixed 92px, #24282A, hidden until playback starts)
         self.player_dock = QFrame(central)
         self.player_dock.setObjectName("PlayerDock")
-        self.player_dock.setFixedHeight(92)
+        self.player_dock.setFixedHeight(self._dock_base_height)
         self.player_dock.setVisible(False)
 
         dock_outer = QVBoxLayout(self.player_dock)
@@ -4413,12 +4666,16 @@ class YouTubeAudioWindow(QMainWindow):
         dock_outer.setSpacing(6)
 
         # Top row inside dock: Left Metadata + Center Controls + Right Volume/YT
-        dock_top = QHBoxLayout()
+        dock_top = QGridLayout()
         dock_top.setContentsMargins(0, 0, 0, 0)
-        dock_top.setSpacing(12)
+        dock_top.setSpacing(9)
+        dock_top.setColumnStretch(0, 1)
+        dock_top.setColumnStretch(2, 1)
+        self._dock_top_layout = dock_top
 
-        # Left Cluster (40% max): 56x56px rounded artwork + Track Title + Channel/Mix + Status
+        # Left Cluster: 56x56px rounded artwork + Track Title + Channel/Mix + Status
         left_cluster = QWidget(self.player_dock)
+        self._left_cluster = left_cluster
         left_layout = QHBoxLayout(left_cluster)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(12)
@@ -4455,19 +4712,37 @@ class YouTubeAudioWindow(QMainWindow):
         self.pause_btn = VectorIconButton("play", size=38, circle_accent=True, tooltip="Play / Pause", parent=center_cluster)
         self.next_btn = VectorIconButton("next", size=32, tooltip="Next Track", parent=center_cluster)
         self.stop_btn = VectorIconButton("stop", size=30, tooltip="Stop Playback", parent=center_cluster)
-        self.repeat_btn = VectorIconButton("repeat", size=30, tooltip="Toggle Repeat Track", parent=center_cluster)
+        self.repeat_btn = VectorIconButton(
+            "repeat", size=30, active_circle=True, tooltip="Toggle Repeat Track", parent=center_cluster
+        )
+        self.subtitle_btn = VectorIconButton(
+            "cc", size=30, active_circle=True, tooltip="Show subtitles", parent=center_cluster
+        )
 
         self.prev_btn.clicked.connect(self.prev_track)
         self.pause_btn.clicked.connect(self.toggle_pause)
         self.next_btn.clicked.connect(self.skip_track)
         self.stop_btn.clicked.connect(self.stop_playback)
         self.repeat_btn.clicked.connect(self.toggle_repeat)
+        self.subtitle_btn.clicked.connect(self.toggle_subtitles)
+        self.subtitle_btn.setVisible(False)
+        subtitle_btn_policy = self.subtitle_btn.sizePolicy()
+        subtitle_btn_policy.setRetainSizeWhenHidden(True)
+        self.subtitle_btn.setSizePolicy(subtitle_btn_policy)
+        self._center_playback_cluster = center_cluster
 
         center_layout.addWidget(self.prev_btn)
         center_layout.addWidget(self.pause_btn)
         center_layout.addWidget(self.next_btn)
         center_layout.addWidget(self.stop_btn)
         center_layout.addWidget(self.repeat_btn)
+        center_layout.addWidget(self.subtitle_btn)
+        center_size = center_layout.sizeHint()
+        center_cluster.setFixedSize(center_size)
+        center_anchor = QWidget(self.player_dock)
+        center_anchor.setFixedSize(center_size)
+        center_anchor.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._center_playback_anchor = center_anchor
 
         # Right Cluster: Volume Icon + 80px Slider + Open in YouTube Button
         right_cluster = QWidget(self.player_dock)
@@ -4488,19 +4763,75 @@ class YouTubeAudioWindow(QMainWindow):
         right_layout.addWidget(self.vol_slider)
         right_layout.addWidget(self.open_yt_btn)
 
-        dock_top.addWidget(left_cluster, 4)
-        dock_top.addWidget(center_cluster, 0, Qt.AlignmentFlag.AlignCenter)
-        dock_top.addWidget(right_cluster, 3, Qt.AlignmentFlag.AlignRight)
+        dock_top.addWidget(left_cluster, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        dock_top.addWidget(center_anchor, 0, 1, Qt.AlignmentFlag.AlignCenter)
+        dock_top.addWidget(
+            right_cluster,
+            0,
+            2,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+
+        self.subtitle_row_widget = QWidget(self.player_dock)
+        self.subtitle_row_widget.setObjectName("DockSubtitleBay")
+        subtitle_row = QHBoxLayout(self.subtitle_row_widget)
+        subtitle_row.setContentsMargins(12, 2, 12, 2)
+        subtitle_row.setSpacing(0)
+        self.subtitle_label = MarqueeLabel(
+            "",
+            self.subtitle_row_widget,
+            scroll_step=3.0,
+            scroll_gap=36,
+            scroll_interval_ms=20,
+            scroll_delay_ticks=5,
+        )
+        self._subtitle_base_font = QFont("Segoe UI")
+        self._subtitle_base_font.setPixelSize(self._subtitle_base_font_size)
+        self._subtitle_base_font.setWeight(QFont.Weight.Medium)
+        self.subtitle_label.setFont(QFont(self._subtitle_base_font))
+        self.subtitle_label.setObjectName("DockSubtitleText")
+        self.subtitle_label.setMinimumHeight(28)
+        self.subtitle_label.setMaximumHeight(40)
+        self.subtitle_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.subtitle_label.setWordWrap(False)
+        self.subtitle_label.set_scrolling_enabled(False)
+        self.subtitle_label.setToolTip("Current subtitle")
+        self._subtitle_opacity_effect = QGraphicsOpacityEffect(self.subtitle_label)
+        self._subtitle_opacity_effect.setOpacity(1.0)
+        self.subtitle_label.setGraphicsEffect(self._subtitle_opacity_effect)
+        self.subtitle_settings_btn = VectorIconButton(
+            "settings",
+            size=26,
+            tooltip="Subtitle settings",
+            parent=self.subtitle_row_widget,
+        )
+        self.subtitle_settings_btn.clicked.connect(self.open_subtitle_settings)
+        self.subtitle_settings_btn.setVisible(False)
+        settings_policy = self.subtitle_settings_btn.sizePolicy()
+        settings_policy.setRetainSizeWhenHidden(True)
+        self.subtitle_settings_btn.setSizePolicy(settings_policy)
+        subtitle_row.addSpacing(32)
+        subtitle_row.addWidget(self.subtitle_label, 1)
+        subtitle_row.addSpacing(6)
+        subtitle_row.addWidget(self.subtitle_settings_btn, 0, Qt.AlignmentFlag.AlignRight)
+        self.subtitle_row_widget.setVisible(False)
 
         # Bottom Scrubber Row inside Dock: Live Indicator + Elapsed + SeekBar + Duration
         scrubber_row = QHBoxLayout()
-        scrubber_row.setContentsMargins(68, 0, 0, 0)
+        scrubber_row.setContentsMargins(0, 0, 0, 0)
         scrubber_row.setSpacing(8)
 
-        self.live_indicator = LiveIndicatorWidget(self.player_dock)
+        scrubber_left = QWidget(self.player_dock)
+        scrubber_left.setFixedWidth(110)
+        scrubber_left_layout = QHBoxLayout(scrubber_left)
+        scrubber_left_layout.setContentsMargins(0, 0, 0, 0)
+        scrubber_left_layout.setSpacing(8)
+
+        self.live_indicator = LiveIndicatorWidget(scrubber_left)
         self.live_indicator.clicked.connect(self._jump_to_live)
 
-        self.elapsed_label = QLabel("0:00", self.player_dock)
+        self.elapsed_label = QLabel("0:00", scrubber_left)
         self.elapsed_label.setObjectName("TimestampText")
         self.elapsed_label.setFixedWidth(48)
         self.elapsed_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -4508,26 +4839,112 @@ class YouTubeAudioWindow(QMainWindow):
         _sp_elapsed.setRetainSizeWhenHidden(True)
         self.elapsed_label.setSizePolicy(_sp_elapsed)
 
+        scrubber_left_layout.addWidget(self.live_indicator)
+        scrubber_left_layout.addWidget(self.elapsed_label)
+
         self.seek_slider = SeekBarWidget(self.player_dock)
         self.seek_slider.seek_pressed.connect(self._on_seek_press)
         self.seek_slider.seek_moved.connect(self._on_seek_drag)
         self.seek_slider.seek_released.connect(self._on_seek_release)
 
-        self.duration_label = QLabel("0:00", self.player_dock)
+        scrubber_right = QWidget(self.player_dock)
+        scrubber_right.setFixedWidth(110)
+        scrubber_right_layout = QHBoxLayout(scrubber_right)
+        scrubber_right_layout.setContentsMargins(0, 0, 0, 0)
+        scrubber_right_layout.setSpacing(0)
+        scrubber_right_layout.addStretch(1)
+
+        self.duration_label = QLabel("0:00", scrubber_right)
         self.duration_label.setObjectName("TimestampText")
         self.duration_label.setFixedWidth(54)
         self.duration_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        scrubber_right_layout.addWidget(self.duration_label)
 
-        scrubber_row.addWidget(self.live_indicator, 0, Qt.AlignmentFlag.AlignVCenter)
-        scrubber_row.addWidget(self.elapsed_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        scrubber_row.addWidget(scrubber_left, 0, Qt.AlignmentFlag.AlignVCenter)
         scrubber_row.addWidget(self.seek_slider, 1, Qt.AlignmentFlag.AlignVCenter)
-        scrubber_row.addWidget(self.duration_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        scrubber_row.addWidget(scrubber_right, 0, Qt.AlignmentFlag.AlignVCenter)
 
         dock_outer.addLayout(dock_top)
+        dock_outer.addWidget(self.subtitle_row_widget)
         dock_outer.addLayout(scrubber_row)
         root_layout.addWidget(self.player_dock)
 
         self._update_tab_styles()
+        QTimer.singleShot(0, self._center_playback_controls)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self, "subtitle_cues", None):
+            QTimer.singleShot(0, self._refit_subtitle_layout)
+        if hasattr(self, "_center_playback_cluster"):
+            QTimer.singleShot(0, self._center_playback_controls)
+
+    def _center_playback_controls(self):
+        if (
+            not hasattr(self, "_center_playback_cluster")
+            or not self.player_dock.isVisible()
+            or self.player_dock.width() < 200
+        ):
+            return
+        dock = self.player_dock
+        cluster = self._center_playback_cluster
+        anchor = self._center_playback_anchor
+        left_cluster = self._left_cluster
+        right_cluster = self.open_yt_btn.parentWidget()
+        target_left = round(
+            dock.width() / 2
+            - self.pause_btn.mapTo(
+                cluster,
+                QPoint(self.pause_btn.width() // 2, self.pause_btn.height() // 2),
+            ).x()
+        )
+        target_right = target_left + cluster.width()
+        margins = dock.layout().contentsMargins()
+        needed_gap = self._dock_top_layout.spacing()
+        desired_left_width = min(
+            287,
+            max(
+                left_cluster.minimumSizeHint().width(),
+                target_left - margins.left() - needed_gap,
+            ),
+        )
+        right_fixed_width = (
+            self.vol_icon.width()
+            + self.open_yt_btn.width()
+            + right_cluster.layout().spacing() * 2
+        )
+        volume_width = max(
+            40,
+            min(
+                80,
+                dock.width()
+                - margins.right()
+                - target_right
+                - needed_gap
+                - right_fixed_width,
+            ),
+        )
+        layout_changed = False
+        if left_cluster.minimumWidth() != desired_left_width:
+            left_cluster.setMinimumWidth(desired_left_width)
+            layout_changed = True
+        if self.vol_slider.width() != volume_width:
+            self.vol_slider.setFixedSize(volume_width, 18)
+            layout_changed = True
+        if layout_changed:
+            self._dock_top_layout.activate()
+            dock.layout().activate()
+            right_cluster.layout().activate()
+            target_left = round(
+                dock.width() / 2
+                - self.pause_btn.mapTo(
+                    cluster,
+                    QPoint(self.pause_btn.width() // 2, self.pause_btn.height() // 2),
+                ).x()
+            )
+        cluster.setGeometry(target_left, anchor.y(), cluster.width(), anchor.height())
+        cluster.show()
+        cluster.raise_()
 
     def eventFilter(self, obj, event):
         search_input = getattr(self, "search_input", None)
@@ -4548,12 +4965,15 @@ class YouTubeAudioWindow(QMainWindow):
             return
         if self.player_dock.parentWidget() is None and getattr(self, "_dock_layout", None) is not None:
             self._dock_layout.addWidget(self.player_dock)
-        self.player_dock.setFixedHeight(92)
+        self.player_dock.setFixedHeight(
+            self._dock_subtitle_height if self.subtitle_enabled else self._dock_base_height
+        )
         self._dock_visible = True
         if hasattr(self, "_orig_dock_set_visible"):
             self._orig_dock_set_visible(True)
         else:
             self.player_dock.setVisible(True)
+        QTimer.singleShot(0, self._center_playback_controls)
 
     # ---------------- Theme Styling & Smooth Ambient Transition ----------------
     def _apply_theme_colors(self, theme: dict[str, str]):
@@ -4716,6 +5136,14 @@ class YouTubeAudioWindow(QMainWindow):
             font-size: 11px;
             font-weight: 500;
         }}
+        QWidget#DockSubtitleBay {{
+            background-color: transparent;
+            border: none;
+        }}
+        QLabel#DockSubtitleText {{
+            color: #f5f5f7;
+            letter-spacing: -0.224px;
+        }}
         QLabel#TimestampText {{
             color: {TOKEN_TEXT_MUTED};
             font-size: 11px;
@@ -4727,6 +5155,12 @@ class YouTubeAudioWindow(QMainWindow):
             theme["accent"], theme["accent_hover"], theme["accent_active"], theme["accent_subtle"]
         )
         self.repeat_btn.set_theme_colors(
+            theme["accent"], theme["accent_hover"], theme["accent_active"], theme["accent_subtle"]
+        )
+        self.subtitle_btn.set_theme_colors(
+            theme["accent"], theme["accent_hover"], theme["accent_active"], theme["accent_subtle"]
+        )
+        self.subtitle_settings_btn.set_theme_colors(
             theme["accent"], theme["accent_hover"], theme["accent_active"], theme["accent_subtle"]
         )
         self.seek_slider.set_theme_colors(theme["accent"], theme["accent_hover"])
@@ -5235,6 +5669,8 @@ class YouTubeAudioWindow(QMainWindow):
     def _ui_clock_tick(self):
         if self._quitting:
             return
+        if self._clock_resolution_pending:
+            return
         if self.current_is_live:
             if self._clock_running or self.live_start_timestamp is not None:
                 sec_int = int(self._get_live_streamed_seconds())
@@ -5359,7 +5795,9 @@ class YouTubeAudioWindow(QMainWindow):
             self._hide_dock_when_stopped = False
             if self.player_dock.parentWidget() is None and layout is not None:
                 layout.addWidget(self.player_dock)
-            self.player_dock.setFixedHeight(92)
+            self.player_dock.setFixedHeight(
+                self._dock_subtitle_height if self.subtitle_enabled else self._dock_base_height
+            )
             self._dock_visible = True
             self._orig_dock_set_visible(True)
             if layout is not None:
@@ -5696,8 +6134,10 @@ class YouTubeAudioWindow(QMainWindow):
             self.session_id += 1
             stopped_session = self.session_id
             self.stop_requested = True
+        self._clear_subtitles(animate=False)
         self._interrupt_event.set()
         self._sync_smooth_clock(0.0, running=False)
+        self._clock_resolution_pending = False
         self.current_video_id = None
         self.current_is_live = False
         self.live_start_timestamp = None
@@ -5767,7 +6207,15 @@ class YouTubeAudioWindow(QMainWindow):
 
     # ---------------- Core Audio Playback & Queue Resolution ----------------
     def play_target(self, target: str, prefilled_track: dict | None = None, preserve_mix: bool = False):
+        frozen_elapsed = self._get_smooth_elapsed()
+        self._clock_resolution_pending = True
+        self._sync_smooth_clock(frozen_elapsed, running=False)
+        self.current_elapsed = frozen_elapsed
+        if not self.current_is_live:
+            self.elapsed_label.setText(format_time(int(frozen_elapsed)))
+            self.seek_slider.set_value(frozen_elapsed)
         self._hide_dock_when_stopped = False
+        self._clear_subtitles()
         self._show_player_dock()
         with self._mpv_lock:
             self.session_id += 1
@@ -5853,6 +6301,564 @@ class YouTubeAudioWindow(QMainWindow):
                 }
         finally:
             _remove_temp_file(ck_snap)
+
+    def _clear_subtitles(self, animate: bool = True):
+        with self._subtitle_lock:
+            self._subtitle_track_token = uuid.uuid4().hex
+            self._subtitle_request_token += 1
+            self.subtitle_tracks = []
+            self.selected_subtitle_track = None
+            self.subtitle_cues = []
+            self._subtitle_cue_starts = []
+            self.subtitle_enabled = False
+            self._subtitle_error_text = ""
+        self._refit_subtitle_layout()
+        self._subtitle_timer.stop()
+        self._set_subtitle_display_text("", immediate=True)
+        self.subtitle_label.setToolTip("Current subtitle")
+        self.subtitle_btn.setVisible(False)
+        self.subtitle_btn.set_active_toggle(False)
+        self.subtitle_settings_btn.setVisible(False)
+        self._animate_subtitle_dock(False, immediate=not animate)
+
+    def _reset_subtitles_for_track(self, session_id: int, video_id: str, track_token: str):
+        if session_id != self.session_id:
+            return
+        with self._subtitle_lock:
+            if track_token != self._subtitle_track_token:
+                return
+            self._subtitle_request_token += 1
+            self.subtitle_tracks = []
+            self.selected_subtitle_track = None
+            self.subtitle_cues = []
+            self._subtitle_cue_starts = []
+            self.subtitle_enabled = False
+            self._subtitle_error_text = ""
+        self._refit_subtitle_layout()
+        self._subtitle_timer.stop()
+        self._set_subtitle_display_text("", immediate=True)
+        self.subtitle_label.setToolTip("Current subtitle")
+        self.subtitle_btn.setVisible(False)
+        self.subtitle_btn.set_active_toggle(False)
+        self.subtitle_settings_btn.setVisible(False)
+        self._animate_subtitle_dock(False, immediate=True)
+        threading.Thread(
+            target=self._discover_subtitles_worker,
+            args=(video_id, session_id, track_token),
+            daemon=True,
+        ).start()
+
+    def _discover_subtitles_worker(self, video_id: str, session_id: int, track_token: str):
+        cookie_snapshot = _create_cookie_snapshot()
+        try:
+            options = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "skip_download": True,
+                "listsubtitles": True,
+                "socket_timeout": 12,
+                "extractor_retries": 1,
+            }
+            if cookie_snapshot:
+                options["cookiefile"] = cookie_snapshot
+            with yt_dlp.YoutubeDL(options) as ydl:
+                info = ydl.extract_info(
+                    f"https://www.youtube.com/watch?v={video_id}",
+                    download=False,
+                )
+            tracks = _subtitle_tracks_from_info(info if isinstance(info, dict) else {})
+            self._run_on_ui(
+                lambda catalog=tracks: self._apply_subtitle_catalog(
+                    catalog,
+                    session_id,
+                    track_token,
+                )
+            )
+        except Exception as exc:
+            print(f"[Subtitle discovery warning]: {str(exc)[:180]}")
+        finally:
+            _remove_temp_file(cookie_snapshot)
+
+    def _apply_subtitle_catalog(
+        self,
+        tracks: list[dict[str, str]],
+        session_id: int,
+        track_token: str,
+    ):
+        if session_id != self.session_id:
+            return
+        with self._subtitle_lock:
+            if track_token != self._subtitle_track_token:
+                return
+            self.subtitle_tracks = list(tracks)
+            preferred = self.subtitle_preferred_language
+            selected = next(
+                (track for track in tracks if track["language_code"] == preferred),
+                None,
+            )
+            if selected is None:
+                selected = next((track for track in tracks if track["kind"] == "uploaded"), None)
+            if selected is None and tracks:
+                selected = tracks[0]
+            self.selected_subtitle_track = selected
+        self.subtitle_btn.setVisible(bool(tracks))
+        self.subtitle_btn.setToolTip(
+            "Show subtitles" if tracks else "No subtitles available for this video"
+        )
+
+    def toggle_subtitles(self):
+        with self._subtitle_lock:
+            if not self.subtitle_tracks:
+                return
+            self.subtitle_enabled = not self.subtitle_enabled
+            enabled = self.subtitle_enabled
+            self._subtitle_request_token += 1
+            self.subtitle_cues = []
+            self._subtitle_cue_starts = []
+            self._subtitle_error_text = ""
+            selected = self.selected_subtitle_track
+        self._refit_subtitle_layout()
+        self.subtitle_btn.set_active_toggle(enabled)
+        self.subtitle_btn.setToolTip("Hide subtitles" if enabled else "Show subtitles")
+        self.subtitle_settings_btn.setVisible(enabled)
+        self._set_subtitle_display_text("", immediate=True)
+        if enabled:
+            self.subtitle_row_widget.setVisible(True)
+            self._subtitle_timer.start()
+            self._animate_subtitle_dock(True)
+            if selected:
+                self._start_subtitle_download(selected)
+        else:
+            self._subtitle_timer.stop()
+            self._animate_subtitle_dock(False)
+
+    def open_subtitle_settings(self):
+        with self._subtitle_lock:
+            tracks = list(self.subtitle_tracks)
+            selected = self.selected_subtitle_track
+        if not self.subtitle_enabled or not tracks:
+            return
+        previous_popup = getattr(self, "_subtitle_language_popup", None)
+        if previous_popup is not None:
+            previous_popup.close()
+            previous_popup.deleteLater()
+
+        popup = QFrame(
+            self,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint,
+        )
+        popup.setObjectName("SubtitleLanguagePopup")
+        popup.setStyleSheet(
+            "QFrame#SubtitleLanguagePopup { background-color: #0e0e0e; "
+            "border: 1px solid #333336; border-radius: 10px; }"
+            "QLabel#SubtitleLanguageHeading { color: #f5f5f7; "
+            "font-size: 13px; font-weight: 600; padding: 6px 8px; }"
+            "QCheckBox#SubtitleScrollToggle { color: #f5f5f7; font-size: 12px; "
+            "spacing: 8px; padding: 2px 8px; }"
+            "QCheckBox#SubtitleScrollToggle::indicator { width: 16px; height: 16px; "
+            "background: #1d1d1f; border: 1px solid #6e6e73; border-radius: 4px; }"
+            "QCheckBox#SubtitleScrollToggle::indicator:checked { "
+            "background: #333336; border-color: #86868b; }"
+            "QListWidget#SubtitleLanguageList { background: #1d1d1f; color: #f5f5f7; "
+            "border: none; outline: none; }"
+            "QListWidget#SubtitleLanguageList::item { min-height: 30px; padding: 3px 10px; "
+            "border-radius: 6px; }"
+            "QListWidget#SubtitleLanguageList::item:hover { background-color: #333336; }"
+            "QListWidget#SubtitleLanguageList::item:selected { "
+            "background-color: #333336; color: #f5f5f7; }"
+            "QScrollBar:vertical { background: transparent; width: 9px; margin: 3px; }"
+            "QScrollBar::handle:vertical { background: #6e6e73; "
+            "min-height: 28px; border-radius: 4px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
+        layout = QVBoxLayout(popup)
+        layout.setContentsMargins(10, 8, 8, 8)
+        layout.setSpacing(4)
+
+        heading = QLabel("Subtitle settings", popup)
+        heading.setObjectName("SubtitleLanguageHeading")
+        layout.addWidget(heading)
+
+        scroll_toggle = TickCheckBox("Scroll subtitles vertically", popup)
+        scroll_toggle.setObjectName("SubtitleScrollToggle")
+        scroll_toggle.setChecked(self.subtitle_scrolling_enabled)
+        scroll_toggle.toggled.connect(self.set_subtitle_scrolling_enabled)
+        layout.addWidget(scroll_toggle)
+
+        language_list = QListWidget(popup)
+        language_list.setObjectName("SubtitleLanguageList")
+        language_list.setUniformItemSizes(True)
+        language_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        language_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        language_list.setFixedHeight(min(380, max(72, len(tracks) * 36)))
+        language_list.setFixedWidth(420)
+        for index, track in enumerate(tracks):
+            item = QListWidgetItem(track["label"])
+            item.setData(Qt.ItemDataRole.UserRole, index)
+            item.setToolTip(track["label"])
+            language_list.addItem(item)
+            if selected and selected["url"] == track["url"]:
+                language_list.setCurrentItem(item)
+        layout.addWidget(language_list)
+
+        def choose_language(item: QListWidgetItem):
+            track_index = item.data(Qt.ItemDataRole.UserRole)
+            popup.close()
+            popup.deleteLater()
+            self._subtitle_language_popup = None
+            self._select_subtitle_track(tracks[int(track_index)])
+
+        language_list.itemClicked.connect(choose_language)
+        popup.setFixedSize(440, language_list.height() + 74)
+        self._subtitle_language_popup = popup
+
+        button_top_left = self.subtitle_settings_btn.mapToGlobal(QPoint(0, 0))
+        screen = self.subtitle_settings_btn.screen().availableGeometry()
+        x = min(
+            max(button_top_left.x(), screen.left()),
+            screen.right() - popup.width() + 1,
+        )
+        y = button_top_left.y() + self.subtitle_settings_btn.height()
+        if y + popup.height() > screen.bottom() + 1:
+            y = button_top_left.y() - popup.height()
+        popup.move(x, y)
+        popup.show()
+
+    def _select_subtitle_track(self, track: dict[str, str]):
+        with self._subtitle_lock:
+            if not self.subtitle_enabled:
+                return
+            self.selected_subtitle_track = track
+            self.subtitle_preferred_language = track["language_code"]
+            self._subtitle_request_token += 1
+            self.subtitle_cues = []
+            self._subtitle_cue_starts = []
+            self._subtitle_error_text = ""
+        self._refit_subtitle_layout()
+        self._set_subtitle_display_text("", immediate=True)
+        self._start_subtitle_download(track)
+
+    def _start_subtitle_download(self, track: dict[str, str]):
+        with self._subtitle_lock:
+            if not self.subtitle_enabled or track not in self.subtitle_tracks:
+                return
+            self._subtitle_request_token += 1
+            request_token = self._subtitle_request_token
+            track_token = self._subtitle_track_token
+            session_id = self.session_id
+            is_live = self.current_is_live
+        threading.Thread(
+            target=self._subtitle_download_worker,
+            args=(track, session_id, track_token, request_token, is_live),
+            daemon=True,
+        ).start()
+
+    def _subtitle_request_is_current(
+        self,
+        session_id: int,
+        track_token: str,
+        request_token: int,
+    ) -> bool:
+        with self._subtitle_lock:
+            return (
+                session_id == self.session_id
+                and track_token == self._subtitle_track_token
+                and request_token == self._subtitle_request_token
+                and self.subtitle_enabled
+            )
+
+    def _subtitle_download_worker(
+        self,
+        track: dict[str, str],
+        session_id: int,
+        track_token: str,
+        request_token: int,
+        is_live: bool,
+    ):
+        cookie_snapshot = _create_cookie_snapshot()
+        try:
+            options = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "socket_timeout": 12,
+            }
+            if cookie_snapshot:
+                options["cookiefile"] = cookie_snapshot
+            with yt_dlp.YoutubeDL(options) as ydl:
+                while self._subtitle_request_is_current(
+                    session_id,
+                    track_token,
+                    request_token,
+                ):
+                    response = ydl.urlopen(track["url"])
+                    try:
+                        text = response.read().decode("utf-8-sig", errors="replace")
+                    finally:
+                        response.close()
+                    cues = _parse_webvtt(text)
+                    self._run_on_ui(
+                        lambda parsed=cues: self._apply_subtitle_cues(
+                            parsed,
+                            session_id,
+                            track_token,
+                            request_token,
+                        )
+                    )
+                    if not is_live:
+                        break
+                    for _ in range(10):
+                        if not self._subtitle_request_is_current(
+                            session_id,
+                            track_token,
+                            request_token,
+                        ):
+                            return
+                        time.sleep(0.5)
+        except Exception as exc:
+            error_text = str(exc)
+            if "429" in error_text:
+                message = "YouTube is slowing down caption requests. Please wait a bit and try again."
+            else:
+                message = "Couldn't load captions for this language. Try another language or try again later."
+            self._run_on_ui(
+                lambda text=message: self._set_subtitle_error(
+                    text,
+                    session_id,
+                    track_token,
+                    request_token,
+                )
+            )
+            print(f"[Subtitle fetch warning for {track['language_code']}]: {error_text[:180]}")
+        finally:
+            _remove_temp_file(cookie_snapshot)
+
+    def _set_subtitle_error(
+        self,
+        message: str,
+        session_id: int,
+        track_token: str,
+        request_token: int,
+    ):
+        with self._subtitle_lock:
+            if (
+                session_id != self.session_id
+                or track_token != self._subtitle_track_token
+                or request_token != self._subtitle_request_token
+                or not self.subtitle_enabled
+            ):
+                return
+            self._subtitle_error_text = message
+        self._update_subtitle_caption()
+
+    def _refit_subtitle_layout(self):
+        if not hasattr(self, "subtitle_label"):
+            return
+        width = self.subtitle_label.contentsRect().width()
+        if width <= 0:
+            return
+        cues = self.subtitle_cues
+        texts = [cue[2] for cue in cues if cue[2]]
+        font_size = self._subtitle_base_font_size
+        font = QFont(self._subtitle_base_font)
+        font_metrics = QFontMetrics(font)
+        longest_width = max(
+            (font_metrics.horizontalAdvance(text) for text in texts),
+            default=0,
+        )
+        while font_size > self._subtitle_min_font_size and longest_width + 8 > width:
+            font_size -= 1
+            font = QFont(self._subtitle_base_font)
+            font.setPixelSize(font_size)
+            font_metrics = QFontMetrics(font)
+            longest_width = max(
+                (font_metrics.horizontalAdvance(text) for text in texts),
+                default=0,
+            )
+
+        self.subtitle_label.setFont(font)
+        self.subtitle_label.setWordWrap(False)
+        self.subtitle_label._update_scroll_state(reset=True)
+        self.subtitle_label.setMinimumHeight(28)
+        self.subtitle_label.setMaximumHeight(40)
+        self._dock_subtitle_height = self._dock_subtitle_base_height
+        dock_animation = self._subtitle_dock_anim
+        animation_target = (
+            round(float(dock_animation.endValue()))
+            if dock_animation is not None
+            else None
+        )
+        if (
+            self.subtitle_enabled
+            and self.subtitle_row_widget.isVisible()
+            and self.player_dock.height() != self._dock_subtitle_height
+            and animation_target != self._dock_subtitle_height
+        ):
+            self._animate_subtitle_dock(True)
+
+    def _apply_subtitle_cues(
+        self,
+        cues: list[tuple[float, float, str]],
+        session_id: int,
+        track_token: str,
+        request_token: int,
+    ):
+        with self._subtitle_lock:
+            if (
+                session_id != self.session_id
+                or track_token != self._subtitle_track_token
+                or request_token != self._subtitle_request_token
+                or not self.subtitle_enabled
+            ):
+                return
+            self.subtitle_cues = cues
+            self._subtitle_cue_starts = [cue[0] for cue in cues]
+            self._subtitle_error_text = "" if cues else "No caption text came back for this language."
+        self._refit_subtitle_layout()
+        self._update_subtitle_caption()
+
+    def _set_subtitle_display_text(self, text: str, immediate: bool = False):
+        if text == self.subtitle_label.text():
+            return
+        if not text and self._subtitle_exit_animating and not immediate:
+            return
+        if self._subtitle_text_anim is not None:
+            old_animation = self._subtitle_text_anim
+            self._subtitle_text_anim = None
+            old_animation.stop()
+            old_animation.deleteLater()
+        self._subtitle_exit_animating = False
+        if not text and self.subtitle_scrolling_enabled and not immediate:
+            start_opacity = self._subtitle_opacity_effect.opacity()
+            start_offset = self.subtitle_label.entry_offset()
+            self._subtitle_exit_animating = True
+            animation = QVariantAnimation(self)
+            animation.setDuration(140)
+            animation.setStartValue(0.0)
+            animation.setEndValue(1.0)
+            animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+            def animate_disappearance(value):
+                progress = float(value)
+                self._subtitle_opacity_effect.setOpacity(start_opacity * (1.0 - progress))
+                self.subtitle_label.set_entry_offset(
+                    start_offset + (-14.0 - start_offset) * progress
+                )
+
+            def finish_disappearance():
+                if self._subtitle_text_anim is not animation:
+                    return
+                self.subtitle_label.setText("")
+                self.subtitle_label.set_entry_offset(0.0)
+                self._subtitle_opacity_effect.setOpacity(1.0)
+                self._subtitle_exit_animating = False
+                self._subtitle_text_anim = None
+                animation.deleteLater()
+
+            animation.valueChanged.connect(animate_disappearance)
+            animation.finished.connect(finish_disappearance)
+            self._subtitle_text_anim = animation
+            animation.start()
+            return
+        self.subtitle_label.setText(text)
+        if not text or not self.subtitle_scrolling_enabled:
+            self.subtitle_label.set_entry_offset(0.0)
+            self._subtitle_opacity_effect.setOpacity(1.0)
+            return
+        self._subtitle_opacity_effect.setOpacity(0.25)
+        self.subtitle_label.set_entry_offset(14.0)
+        animation = QVariantAnimation(self)
+        animation.setDuration(140)
+        animation.setStartValue(0.0)
+        animation.setEndValue(1.0)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def animate_caption(value):
+            progress = float(value)
+            self._subtitle_opacity_effect.setOpacity(0.25 + 0.75 * progress)
+            self.subtitle_label.set_entry_offset(14.0 * (1.0 - progress))
+
+        def finish_caption():
+            if self._subtitle_text_anim is not animation:
+                return
+            self._subtitle_opacity_effect.setOpacity(1.0)
+            self.subtitle_label.set_entry_offset(0.0)
+            self._subtitle_text_anim = None
+            animation.deleteLater()
+
+        animation.valueChanged.connect(animate_caption)
+        animation.finished.connect(finish_caption)
+        self._subtitle_text_anim = animation
+        animation.start()
+
+    def set_subtitle_scrolling_enabled(self, enabled: bool):
+        self.subtitle_scrolling_enabled = bool(enabled)
+        self.subtitle_label.set_entry_offset(0.0)
+        if self._subtitle_text_anim is not None:
+            old_animation = self._subtitle_text_anim
+            self._subtitle_text_anim = None
+            old_animation.stop()
+            old_animation.deleteLater()
+        self._subtitle_exit_animating = False
+        self._subtitle_opacity_effect.setOpacity(1.0)
+
+    def _update_subtitle_caption(self):
+        with self._subtitle_lock:
+            if not self.subtitle_enabled:
+                text = ""
+            elif self._subtitle_error_text:
+                text = self._subtitle_error_text
+            elif not self.subtitle_cues:
+                text = ""
+            else:
+                cues = self.subtitle_cues
+                starts = self._subtitle_cue_starts
+                position = self._get_smooth_elapsed()
+                index = bisect_right(starts, position) - 1
+                text = ""
+                if index >= 0 and cues[index][0] <= position < cues[index][1]:
+                    text = cues[index][2]
+        if text != self.subtitle_label.text():
+            self._set_subtitle_display_text(text)
+            self.subtitle_label.setToolTip(text or "Current subtitle")
+
+    def _animate_subtitle_dock(self, expanded: bool, immediate: bool = False):
+        if not hasattr(self, "player_dock"):
+            return
+        if self._subtitle_dock_anim is not None:
+            self._subtitle_dock_anim.stop()
+            self._subtitle_dock_anim = None
+        target = self._dock_subtitle_height if expanded else self._dock_base_height
+        if expanded:
+            self.subtitle_row_widget.setVisible(True)
+        if immediate:
+            self.player_dock.setFixedHeight(target)
+            if not expanded:
+                self.subtitle_row_widget.setVisible(False)
+            return
+        start = self.player_dock.height() or self._dock_base_height
+        if start == target:
+            if not expanded:
+                self.subtitle_row_widget.setVisible(False)
+            return
+        animation = QVariantAnimation(self)
+        animation.setDuration(240)
+        animation.setStartValue(float(start))
+        animation.setEndValue(float(target))
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.valueChanged.connect(
+            lambda value: self.player_dock.setFixedHeight(int(round(float(value))))
+        )
+        animation.finished.connect(
+            lambda: (
+                self.subtitle_row_widget.setVisible(False)
+                if not expanded and not self.subtitle_enabled
+                else None
+            )
+        )
+        self._subtitle_dock_anim = animation
+        animation.start()
 
     def _resolve_direct_audio_stream(self, video_id: str, use_cookies: bool = True) -> dict | None:
         ck_snap = _create_cookie_snapshot() if use_cookies else None
@@ -6314,9 +7320,18 @@ class YouTubeAudioWindow(QMainWindow):
             self.current_elapsed = 0.0
             self._last_rendered_sec = -1
             self._sync_smooth_clock(0.0, running=False)
+            self._clock_resolution_pending = False
             self.played_ids.add(track["id"])
             if not self.play_history or self.play_history[-1].get("id") != track["id"]:
                 self.play_history = (self.play_history + [track])[-100:]
+
+            subtitle_track_token = uuid.uuid4().hex
+            with self._mpv_lock:
+                if my_session != self.session_id:
+                    break
+                with self._subtitle_lock:
+                    self._subtitle_track_token = subtitle_track_token
+                    self._subtitle_request_token += 1
 
             dur_str = format_time(self.current_duration) if self.current_duration else "Audio"
             mode_tag = (
@@ -6325,9 +7340,10 @@ class YouTubeAudioWindow(QMainWindow):
                 else "Up Next Autoplay"
             )
 
-            def update_now_playing(t=track, d=dur_str, m=mode_tag, s=my_session):
+            def update_now_playing(t=track, d=dur_str, m=mode_tag, s=my_session, st=subtitle_track_token):
                 if s != self.session_id:
                     return
+                self._reset_subtitles_for_track(s, t["id"], st)
                 self._set_dock_paused_hidden(False)
                 self.pause_btn.set_icon_kind("play" if self.desired_paused else "pause")
                 self.title_label.setText(t["title"])

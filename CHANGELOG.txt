@@ -1,5 +1,53 @@
-YouTube Audio v.3.5.8 - Changelog
+YouTube Audio v.3.6.3 - Changelog
 =================================
+
+[v3.6.3] - 2026-12-18
+---------------------
+Changed:
+- Keep "Scroll subtitles vertically" as a checkbox in Subtitle settings.
+- Show a visible tick mark when the subtitle-scroll checkbox is checked.
+- Animate captions upward as they disappear between cue changes.
+
+[v3.6.2] - 2026-12-18
+---------------------
+Changed:
+- Show enabled Repeat and CC controls as smaller, darker circles with white icons.
+- Keep the playback, volume, and Open in Browser controls aligned on one row.
+Fixed:
+- Detect incomplete extraction before package installation and explain how to
+  extract the full app folder.
+- Create or update app-folder and Desktop shortcuts that point to the launcher,
+  clear stale arguments, and start the app after shortcut repair.
+- Use the current version in the app, launcher, documentation, and release files.
+
+[v3.6.1] - 2026-12-17
+---------------------
+Added:
+- YouTube subtitle discovery and a CC toggle in the player dock. The toggle is
+  hidden when no VTT caption tracks are available.
+- A subtitle row with a smooth dock expansion and a language menu for uploaded,
+  automatic, and YouTube-translated caption tracks.
+- On-demand caption downloads, timed cue display, stale-request protection, and
+  periodic refresh for live streams.
+Fixed:
+- Keep large subtitle language lists inside a bounded, scrollable picker instead
+  of expanding the menu across the screen.
+- Show a visible message when YouTube rejects a caption request, including HTTP
+  429 rate limiting, instead of leaving the caption area silently blank.
+- Widen and center the subtitle line, increase caption text size, and place it
+  directly on the player dock without a separate black box.
+- Reserve the CC button's slot while hidden so Repeat and the other player
+  controls stay in the same position when captions are available or unavailable.
+- Center the Play/Pause button exactly in the player dock, allowing the track
+  details to expand and the volume slider to contract on narrower windows.
+- Freeze the previous track's time display while a newly entered link is being
+  resolved, and center the timeline between equal-width timestamp areas.
+- Keep captions on one line, shrink the font for long captions, and use an
+  ellipsis if a caption still exceeds the bay width.
+- Add a "Scroll subtitles vertically" checkbox to enable or disable the upward
+  transition when captions change.
+- Refit captions when the window is resized or the selected language changes.
+- Replace technical caption failure wording with plain-language guidance.
 
 [v3.5.8] - 2026-12-17
 ---------------------
